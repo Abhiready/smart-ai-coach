@@ -410,6 +410,10 @@ const StockDetailPage = ({ stock, onBack }: { stock: Stock; onBack: () => void }
     }
     const price = Number(fullStockData?.price || stock.price || 0) || 0;
 
+    if (!price || price <= 0) {
+      setTradeError("Live price unavailable right now. Please try again in a minute.");
+      return;
+    }
     // quick client-side checks
     if (tradeType === "BUY") {
       const cost = qty * price;

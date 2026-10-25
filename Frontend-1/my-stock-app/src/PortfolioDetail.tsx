@@ -307,9 +307,20 @@ const PortfolioDetail: React.FC = () => {
       setProcessingTrade(true);
       const resolvedTicker = (await resolveTicker(tradeTicker)) ?? tradeTicker.toUpperCase();
       const qty = Number(tradeQty || 0);
-      const price = Number(tradePrice || 0);
-      if (!resolvedTicker || !qty || qty <= 0 || !price || price <= 0) {
+      if (!resolvedTicker || !qty || qty <= 0) {
         setError("Invalid trade inputs.");
+        setProcessingTrade(false);
+        return;
+      }
+      // Always use the live market price, never a typed one
+      let price = 0;
+      try {
+        const r = await fetch(apiUrl(`/api/stock/${encodeURIComponent(resolvedTicker)}`), { credentials: "include" });
+        const j = await r.json().catch(() => ({}));
+        price = Number(j.price ?? 0);
+      } catch {}
+      if (!price || price <= 0) {
+        setError("Live price unavailable right now. Please try again in a minute.");
         setProcessingTrade(false);
         return;
       }
@@ -362,8 +373,13 @@ const PortfolioDetail: React.FC = () => {
           return;
         }
 
-        // server returned non-OK -> fall back to local simulation
-        console.warn("Server trade failed; falling back to local simulation", d);
+        // Server rejected the trade (e.g. not enough shares, price unavailable): show why and stop
+        if (res.status !== 401) {
+          setError(d.error || "Trade failed. Please try again.");
+          setProcessingTrade(false);
+          return;
+        }
+        console.warn("Not logged in; falling back to local simulation", d);
       } catch (err) {
         console.warn("Network error on server trade; falling back to local simulation", err);
       }
@@ -527,16 +543,23 @@ const PortfolioDetail: React.FC = () => {
   }, [holdings]);
 
   // Build a portfolio_summary object to send to the AI coach
-  const getPortfolioSummary = () => {
+    const getPortfolioSummary = () => {
     const holdingsSummary = holdings.map((h) => ({
       ticker: (h.ticker || "").toString().toUpperCase(),
       quantity: Number(h.quantity || 0),
       avg_cost: Number(h.avg_cost || 0),
       current_price: Number(h.currentPrice || 0),
     }));
+    const totalInvested = holdingsSummary.reduce((s, h) => s + h.quantity * h.avg_cost, 0);
+    const currentValue = holdingsSummary.reduce((s, h) => s + h.quantity * h.current_price, 0);
+    const totalPL = currentValue - totalInvested;
     return {
       cash: Number(simulatedCash || 0),
       holdings: holdingsSummary,
+      total_invested: Number(totalInvested.toFixed(2)),
+      current_value: Number(currentValue.toFixed(2)),
+      total_pl: Number(totalPL.toFixed(2)),
+      total_pl_percent: totalInvested > 0 ? Number(((totalPL / totalInvested) * 100).toFixed(2)) : 0,
     };
   };
 
@@ -558,7 +581,8 @@ const PortfolioDetail: React.FC = () => {
       });
       const j = await res.json().catch(() => ({}));
       const reply = j.reply || (j.model ? JSON.stringify(j) : (j.result || j.data || JSON.stringify(j)));
-      setCoachReply(typeof reply === "string" ? reply : JSON.stringify(reply, null, 2));
+      const text = typeof reply === "string" ? reply : JSON.stringify(reply, null, 2);
+      setCoachReply(text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ""));
     } catch (err: any) {
       setCoachReply("Network error talking to coach: " + (err?.message || err));
     } finally {
@@ -567,7 +591,6 @@ const PortfolioDetail: React.FC = () => {
   };
 
   if (loading) return <div>Loading portfolio...</div>;
-  if (error) return <div style={{ color: "red" }}>{error}</div>;
 
   return (
     <div style={{ padding: 20 }}>
@@ -684,7 +707,7 @@ const PortfolioDetail: React.FC = () => {
             <option value="SELL">SELL</option>
           </select>
           <input type="number" value={tradeQty} onChange={(e) => setTradeQty(Number(e.target.value))} min={1} required style={{ width: 100, padding: 6 }} />
-          <input type="number" value={tradePrice} onChange={(e) => setTradePrice(Number(e.target.value))} min={0} step="0.01" required style={{ width: 140, padding: 6 }} />
+          <input type="number" value={tradePrice} readOnly title="Live market price" style={{ width: 140, padding: 6 }} />
           <button type="submit" disabled={processingTrade} style={{ padding: "8px 14px" }}>
             {processingTrade ? "Processing…" : "Submit"}
           </button>

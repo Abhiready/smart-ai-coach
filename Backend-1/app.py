@@ -55,7 +55,7 @@ mysql = MySQL(app)
 
 # --- Caching System ---
 api_cache = {}
-CACHE_DURATION_SECONDS = 10
+CACHE_DURATION_SECONDS = 60
 
 
 CHAT_LOG_DIR = os.path.join(os.path.dirname(__file__), "chat_logs")
@@ -285,32 +285,71 @@ def login_user():
 
 
 # --- Stock Data API Endpoints ---
+DEFAULT_STOCKS = [
+    {"ticker": "RELIANCE", "name": "Reliance Industries"},
+    {"ticker": "TCS", "name": "Tata Consultancy"},
+    {"ticker": "HDFCBANK", "name": "HDFC Bank"},
+    {"ticker": "INFY", "name": "Infosys"},
+    {"ticker": "ICICIBANK", "name": "ICICI Bank"},
+    {"ticker": "SBIN", "name": "State Bank of India"},
+    {"ticker": "ITC", "name": "ITC Limited"},
+    {"ticker": "TATAMOTORS", "name": "Tata Motors"},
+    {"ticker": "WIPRO", "name": "Wipro"},
+    {"ticker": "SUNPHARMA", "name": "Sun Pharma"},
+    {"ticker": "ASIANPAINT", "name": "Asian Paints"},
+    {"ticker": "BAJFINANCE", "name": "Bajaj Finance"},
+    {"ticker": "LT", "name": "Larsen & Toubro"}
+]
+STOCK_NAMES = {s["ticker"]: s["name"] for s in DEFAULT_STOCKS}
+
+yahoo_cooldown_until = 0   # pause Yahoo calls after a rate limit
+COOLDOWN_SECONDS = 60
+
+
 @app.route("/api/stock/<ticker>")
 def get_stock_detail(ticker):
+    global yahoo_cooldown_until
     full_ticker = f"{ticker}.NS"
     cache_key = full_ticker
     current_time = time.time()
+    cached = api_cache.get(cache_key)
 
-    if cache_key in api_cache and current_time - api_cache[cache_key]['timestamp'] < CACHE_DURATION_SECONDS:
-        return jsonify(api_cache[cache_key]['data'])
+    # 1. Fresh cached data: use it
+    if cached and current_time - cached['timestamp'] < CACHE_DURATION_SECONDS:
+        return jsonify(cached['data'])
+
+    # 2. Recently rate limited: don't ask Yahoo again yet
+    if current_time < yahoo_cooldown_until:
+        if cached:
+            return jsonify(cached['data'])
+        return jsonify({"error": "Live prices are temporarily unavailable. Please try again in a minute."}), 503
 
     try:
         stock = yf.Ticker(full_ticker)
-        hist_data = stock.history(period="1d", interval="1m")
+        # One call: last 5 days, so weekends and holidays still have data
+        hist_data = stock.history(period="5d", interval="5m")
         if hist_data.empty:
-            raise ValueError("No intraday data found")
-        history = [{"time": index.strftime('%H:%M'), "price": round(row['Close'], 2)}
-                   for index, row in hist_data.iterrows()]
+            raise ValueError("No price data found")
 
-        info = stock.info
-        price = info.get('currentPrice', info.get('regularMarketPrice', 0))
-        previous_close = info.get('previousClose', price)
+        dates = hist_data.index.date
+        last_day = dates[-1]
+        day_data = hist_data[dates == last_day]
+        prev_data = hist_data[dates < last_day]
+
+        history = [{"time": index.strftime('%H:%M'), "price": round(float(row['Close']), 2)}
+                   for index, row in day_data.iterrows()]
+
+        price = float(day_data['Close'].iloc[-1])
+        if not prev_data.empty:
+            previous_close = float(prev_data['Close'].iloc[-1])
+        else:
+            previous_close = float(day_data['Open'].iloc[0])
         change = price - previous_close
         change_percent = (change / previous_close * 100) if previous_close else 0
 
         full_details = {
             "ticker": ticker,
-            "name": info.get('longName', ticker),
+            "name": STOCK_NAMES.get(ticker, ticker),
             "price": round(price, 2),
             "change": round(change, 2),
             "changePercent": round(change_percent, 2),
@@ -318,30 +357,31 @@ def get_stock_detail(ticker):
         }
         api_cache[cache_key] = {'timestamp': current_time, 'data': full_details}
         return jsonify(full_details)
+
     except Exception as e:
         print(f"ERROR fetching data for {full_ticker}: {e}")
-        return jsonify({"error": f"Failed to fetch live API data for {ticker}"}), 500
+        if "Too Many Requests" in str(e) or "Rate limited" in str(e):
+            yahoo_cooldown_until = current_time + COOLDOWN_SECONDS
+        # 3. Yahoo failed: fall back to the last good data if we have it
+        if cached:
+            return jsonify(cached['data'])
+        return jsonify({"error": "Live prices are temporarily unavailable. Please try again in a minute."}), 503
 
+def get_live_price(ticker):
+    """Reuse the cached stock endpoint to get the current price, or None."""
+    try:
+        resp = get_stock_detail(ticker)
+        if isinstance(resp, tuple):   # error response like (json, 503)
+            return None
+        data = resp.get_json() or {}
+        price = data.get("price")
+        return float(price) if price else None
+    except Exception:
+        return None
 
 @app.route("/api/stocks")
 def get_stocks():
-    # Combined list (your original + extra popular stocks)
-    default_stocks = [
-        {"ticker": "RELIANCE", "name": "Reliance Industries"},
-        {"ticker": "TCS", "name": "Tata Consultancy"},
-        {"ticker": "HDFCBANK", "name": "HDFC Bank"},
-        {"ticker": "INFY", "name": "Infosys"},
-        {"ticker": "ICICIBANK", "name": "ICICI Bank"},
-        {"ticker": "SBIN", "name": "State Bank of India"},
-        {"ticker": "ITC", "name": "ITC Limited"},
-        {"ticker": "TATAMOTORS", "name": "Tata Motors"},
-        {"ticker": "WIPRO", "name": "Wipro"},
-        {"ticker": "SUNPHARMA", "name": "Sun Pharma"},
-        {"ticker": "ASIANPAINT", "name": "Asian Paints"},
-        {"ticker": "BAJFINANCE", "name": "Bajaj Finance"},
-        {"ticker": "LT", "name": "Larsen & Toubro"}
-    ]
-    return jsonify(default_stocks)
+    return jsonify(DEFAULT_STOCKS)
 
 
 @app.route("/api/search/<query>")
@@ -449,19 +489,33 @@ def trade_stock(portfolio_id):
 
     try:
         quantity = int(data.get("quantity") or 0)
-        price = float(data.get("price") or 0)
     except Exception:
-        return jsonify({"error": "Invalid quantity/price"}), 400
-     
-    if not ticker or trade_type not in ("BUY", "SELL") or quantity <= 0 or price <= 0:
+        return jsonify({"error": "Invalid quantity"}), 400
+
+    if not ticker or trade_type not in ("BUY", "SELL") or quantity <= 0:
         return jsonify({"error": "Invalid trade data"}), 400
+
+    # Always use the server's live price; ignore any price sent by the browser
+    price = get_live_price(ticker)
+    if not price or price <= 0:
+        return jsonify({"error": "Live price unavailable right now. Please try again in a minute."}), 503
 
     cur = mysql.connection.cursor()
     try:
-        # ownership check
+                # ownership check
         cur.execute("SELECT id FROM portfolios WHERE id=%s AND user_id=%s", (portfolio_id, session["user"]["id"]))
         if not cur.fetchone():
             return jsonify({"error": "Portfolio not found"}), 404
+
+        # Block selling more shares than the portfolio holds
+        if trade_type == "SELL":
+            cur.execute("""
+                SELECT COALESCE(SUM(CASE WHEN type='BUY' THEN quantity ELSE -quantity END), 0) AS held
+                FROM transactions WHERE portfolio_id=%s AND ticker=%s
+            """, (portfolio_id, ticker))
+            held = int((cur.fetchone() or {}).get("held") or 0)
+            if quantity > held:
+                return jsonify({"error": f"You only hold {held} shares of {ticker}."}), 400
 
         # --- Heuristic classification ---
         coach_class = compute_coach_class_for(cur, portfolio_id, ticker, trade_type, price)
@@ -894,18 +948,7 @@ def ai_coach_chat():
      except Exception:
         computed_summary = None
 
-     # Build a clear prompt for the LLM; include computed_summary if available
-     prompt = "You are an AI trading coach. Be concise and practical (no legal/financial advice).\n\n"
-     if computed_summary:
-        holdings_lines = []
-        for h in computed_summary.get("holdings_summary", []):
-            holdings_lines.append(
-                f"{h['ticker']}: qty={h['quantity']}, avg_cost={h['avg_cost']}, current_price={h['current_price']}, value={h['value']:.2f}"
-            )
-        prompt += "Portfolio summary (computed):\n"
-        prompt += f"Cash: {_format_inr(computed_summary.get('cash', 0))}\n"
-        prompt += "Holdings:\n" + ("\n".join(holdings_lines) if holdings_lines else "none") + "\n\n"
-     prompt += "User: " + user_msg + "\nAssistant:"
+    
 
      # Prepare a user log entry (we'll append to server logs later)
      user_entry = {"role": "user", "text": user_msg, "ts": datetime.datetime.utcnow().isoformat() + "Z"}
@@ -915,22 +958,22 @@ def ai_coach_chat():
      source = None
      model = None
 
-     # 1) Try local Ollama first (works when running on your own machine with Ollama installed)
+          # 1) Try Groq first (hosted, follows instructions well)
      try:
-        model = os.getenv("OLLAMA_MODEL", "llama3")
-        reply_text = call_ollama(prompt, model=model, timeout=40)
-        source = "ollama"
+        model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+        reply_text = call_groq(prompt, model=model, timeout=40)
+        source = "groq"
      except Exception as e:
-        logger.warning("Ollama attempt failed: %s", str(e))
+        logger.warning("Groq attempt failed: %s", str(e))
 
-     # 2) If Ollama isn't available (e.g. deployed on Render with no Ollama binary), try Groq
+     # 2) Fall back to local Ollama if Groq is unavailable
      if reply_text is None:
         try:
-            model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
-            reply_text = call_groq(prompt, model=model, timeout=40)
-            source = "groq"
+            model = os.getenv("OLLAMA_MODEL", "llama3")
+            reply_text = call_ollama(prompt, model=model, timeout=40)
+            source = "ollama"
         except Exception as e:
-            logger.warning("Groq attempt failed: %s", str(e))
+            logger.warning("Ollama attempt failed: %s", str(e))
 
      # If we don't have a reply from Ollama or Groq, use the simple / fallback coach
      if reply_text is None:
@@ -946,6 +989,10 @@ def ai_coach_chat():
             source = "simple"
      else:
         reply_summary = computed_summary
+
+         # Strip terminal formatting codes (e.g. from Ollama's spinner)
+     if reply_text:
+        reply_text = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', reply_text).strip()
 
      # Build assistant log entry
      assistant_entry = {
